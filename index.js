@@ -1,11 +1,15 @@
 #!/usr/bin/env node
 'use strict';
 
-const { spawn, spawnSync, execSync } = require('child_process');
+const { spawnSync } = require('child_process');
 const readline = require('readline');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
+
+// Single source of truth for the version reported to MCP clients.
+let PKG_VERSION = '0.0.0';
+try { PKG_VERSION = require('./package.json').version; } catch {}
 
 // Parse CLI arguments
 const argv = process.argv.slice(2);
@@ -27,6 +31,7 @@ const CONTROL_DIR = path.join(os.tmpdir(), 'mcp-ssh-remote');
 const CONTROL_PATH = path.join(CONTROL_DIR, `ctrl-${HOST}`);
 const SSH_TIMEOUT = 60;
 const LONG_TIMEOUT = 600; // 10 minutes for long-running commands
+const MAX_BUFFER = 50 * 1024 * 1024; // 50MB cap on ssh/rsync stdout+stderr (Node default is only 1MB)
 
 if (!NO_MULTIPLEX) {
   try { fs.mkdirSync(CONTROL_DIR, { recursive: true, mode: 0o700 }); } catch {}
@@ -108,27 +113,26 @@ function rsyncSshOption() {
     : `${base} -o ControlPath=${CONTROL_PATH} -o ControlMaster=auto`;
 }
 
-function ssh(remoteCmd, timeout = SSH_TIMEOUT) {
-  ensureConnection();
-  // Wrap in login shell so ~/.bashrc / /etc/profile.d are sourced (Slurm, conda, etc.)
-  const wrappedCmd = `bash -l -c ${shellQuote(remoteCmd)}`;
-  const result = spawnSync('ssh', [...sshArgs(), wrappedCmd],
-    { encoding: 'utf8', timeout: (timeout + 5) * 1000 });
+// Single spawnSync wrapper: every ssh call goes through here so they share the
+// 50MB maxBuffer (Node's 1MB default truncates large reads/log tails) and the
+// optional stdin pipe (used to avoid ARG_MAX limits on writes).
+function spawnSsh(wrappedCmd, { input, timeout } = {}) {
+  const opts = { encoding: 'utf8', timeout: (timeout + 5) * 1000, maxBuffer: MAX_BUFFER };
+  if (input !== undefined) opts.input = input;
+  return spawnSync('ssh', [...sshArgs(), wrappedCmd], opts);
+}
 
-  // Retry once on timeout — ControlMaster may have dropped mid-flight
+// Run a remote command in a login shell (sources ~/.bashrc, /etc/profile.d — Slurm,
+// conda, etc.), retrying once on ETIMEDOUT in case the ControlMaster dropped mid-flight.
+function runSsh(remoteCmd, { input, timeout = SSH_TIMEOUT } = {}) {
+  ensureConnection();
+  const wrappedCmd = `bash -l -c ${shellQuote(remoteCmd)}`;
+  let result = spawnSsh(wrappedCmd, { input, timeout });
   if (result.error?.code === 'ETIMEDOUT') {
     process.stderr.write('SSH timed out, retrying after reconnect...\n');
     startControlMaster();
-    const retry = spawnSync('ssh', [...sshArgs(), wrappedCmd],
-      { encoding: 'utf8', timeout: (timeout + 5) * 1000 });
-    return {
-      stdout: retry.stdout ?? '',
-      stderr: retry.stderr ?? '',
-      status: retry.status ?? -1,
-      error: retry.error?.message ?? null
-    };
+    result = spawnSsh(wrappedCmd, { input, timeout });
   }
-
   return {
     stdout: result.stdout ?? '',
     stderr: result.stderr ?? '',
@@ -137,26 +141,18 @@ function ssh(remoteCmd, timeout = SSH_TIMEOUT) {
   };
 }
 
-function shellQuote(s) {
-  return "'" + s.replace(/'/g, "'\\''") + "'";
+function ssh(remoteCmd, timeout = SSH_TIMEOUT) {
+  return runSsh(remoteCmd, { timeout });
 }
 
-// Pipe content via stdin to avoid ARG_MAX limits
+// Pipe content via stdin to avoid ARG_MAX limits (inherits the same retry + maxBuffer).
 function sshWithStdin(remoteCmd, stdinData, timeout = SSH_TIMEOUT) {
-  ensureConnection();
-  const wrappedCmd = `bash -l -c ${shellQuote(remoteCmd)}`;
-  const result = spawnSync('ssh', [...sshArgs(), wrappedCmd], {
-    input: stdinData,
-    encoding: 'utf8',
-    timeout: (timeout + 5) * 1000,
-    maxBuffer: 50 * 1024 * 1024 // 50MB
-  });
-  return {
-    stdout: result.stdout ?? '',
-    stderr: result.stderr ?? '',
-    status: result.status ?? -1,
-    error: result.error?.message ?? null
-  };
+  return runSsh(remoteCmd, { input: stdinData, timeout });
+}
+
+// Quote a string as a single shell token; shares safePath's single-quote escaping.
+function shellQuote(s) {
+  return "'" + safePath(s) + "'";
 }
 
 function respond(id, result) {
@@ -179,7 +175,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         command: { type: 'string', description: 'Shell command to execute' },
-        timeout: { type: 'number', description: 'Timeout in seconds (default 30, max 600)' }
+        timeout: { type: 'number', description: 'Timeout in seconds (default 60, max 600)' }
       },
       required: ['command']
     }
@@ -440,10 +436,12 @@ function handleToolCall(name, args) {
   if (name === 'execute_command') {
     const timeout = Math.min(args.timeout || SSH_TIMEOUT, LONG_TIMEOUT);
     const r = ssh(args.command, timeout);
-    const out = r.error
-      ? `ERROR: ${r.error}\nstderr: ${r.stderr}`
-      : (r.stdout + (r.stderr ? `\n[stderr]\n${r.stderr}` : ''));
-    return { content: [{ type: 'text', text: out || '(no output)' }] };
+    if (r.error)
+      return { content: [{ type: 'text', text: `ERROR: ${r.error}\nstderr: ${r.stderr}` }], isError: true };
+    const body = r.stdout + (r.stderr ? `\n[stderr]\n${r.stderr}` : '');
+    // Surface the remote exit code so a non-zero exit isn't mistaken for success.
+    const text = r.status !== 0 ? `[exit ${r.status}]\n${body}` : body;
+    return { content: [{ type: 'text', text: text || '(no output)' }], isError: r.status !== 0 };
   }
 
   // --- read_file ---
@@ -531,7 +529,7 @@ print('OK')
     const maxResults = args.max_results || 100;
     const flags = ['-rn', '--color=never'];
     if (args.case_insensitive) flags.push('-i');
-    if (args.include) flags.push(`--include='${args.include}'`);
+    if (args.include) flags.push(`--include='${safePath(args.include)}'`);
     const r = ssh(`grep ${flags.join(' ')} '${safePath(args.pattern)}' '${sp}' | head -n ${maxResults}`, 60);
     if (r.error)
       return { content: [{ type: 'text', text: `Error: ${r.error}` }], isError: true };
@@ -556,8 +554,8 @@ print('OK')
   if (name === 'slurm_status') {
     const userFlag = args.all_users ? '' : '-u $USER';
     const r = ssh(`squeue ${userFlag} -o "%.10i %.12P %.30j %.8u %.2t %.12M %.6D %R" 2>&1`, 30);
-    if (r.error)
-      return { content: [{ type: 'text', text: `Error: ${r.error}` }], isError: true };
+    if (r.error || r.status !== 0)
+      return { content: [{ type: 'text', text: `Error: ${r.error || r.stdout || r.stderr}` }], isError: true };
     return { content: [{ type: 'text', text: r.stdout + (r.stderr ? `\n${r.stderr}` : '') }] };
   }
 
@@ -586,24 +584,25 @@ print('OK')
     if (args.extra_args) sbatchArgs.push(args.extra_args);
 
     const r = ssh(`sbatch ${sbatchArgs.join(' ')} '${safePath(scriptPath)}' 2>&1`, 30);
-    if (r.error)
-      return { content: [{ type: 'text', text: `Error: ${r.error}` }], isError: true };
+    // Treat as success only if sbatch actually accepted the job.
+    if (r.error || r.status !== 0 || !/Submitted batch job \d+/.test(r.stdout))
+      return { content: [{ type: 'text', text: `sbatch failed: ${r.error || r.stdout || r.stderr || '(no output)'}` }], isError: true };
     return { content: [{ type: 'text', text: r.stdout + (r.stderr ? `\n${r.stderr}` : '') }] };
   }
 
   // --- slurm_cancel ---
   if (name === 'slurm_cancel') {
     const r = ssh(`scancel ${args.job_id} 2>&1`, 15);
-    if (r.error)
-      return { content: [{ type: 'text', text: `Error: ${r.error}` }], isError: true };
+    if (r.error || r.status !== 0)
+      return { content: [{ type: 'text', text: `Error cancelling job ${args.job_id}: ${r.error || r.stdout || r.stderr}` }], isError: true };
     return { content: [{ type: 'text', text: r.stdout || `Cancelled job ${args.job_id}` }] };
   }
 
   // --- slurm_job_info ---
   if (name === 'slurm_job_info') {
     const r = ssh(`scontrol show job ${args.job_id} 2>&1`, 15);
-    if (r.error)
-      return { content: [{ type: 'text', text: `Error: ${r.error}` }], isError: true };
+    if (r.error || r.status !== 0)
+      return { content: [{ type: 'text', text: `Error: ${r.error || r.stdout || r.stderr}` }], isError: true };
     return { content: [{ type: 'text', text: r.stdout + (r.stderr ? `\n${r.stderr}` : '') }] };
   }
 
@@ -670,8 +669,8 @@ print('OK')
     const sp = safePath(args.path);
     const branch = args.branch ? ` origin ${args.branch}` : '';
     const r = ssh(`cd '${sp}' && git pull${branch} 2>&1`, 60);
-    if (r.error)
-      return { content: [{ type: 'text', text: `Error: ${r.error}` }], isError: true };
+    if (r.error || r.status !== 0)
+      return { content: [{ type: 'text', text: `git pull failed: ${r.error || r.stdout || r.stderr}` }], isError: true };
     return { content: [{ type: 'text', text: r.stdout + (r.stderr ? `\n${r.stderr}` : '') }] };
   }
 
@@ -875,7 +874,8 @@ python3 '${pyPath}'
       const stateR = ssh(`sacct -j ${jobId} --format=State%20 --noheader --parsable2 2>&1 | head -1`, 15);
       if (stateR.stdout) {
         state = stateR.stdout.trim();
-        if (TERMINAL_STATES.includes(state)) { reachedTerminal = true; break; }
+        // sacct renders some states with a suffix (e.g. "CANCELLED by 1000"); match the base word.
+        if (TERMINAL_STATES.includes(state.split(' ')[0])) { reachedTerminal = true; break; }
       }
       // Sleep via shell to avoid Node blocking issues
       spawnSync('sleep', ['3'], { timeout: 5000 });
@@ -889,7 +889,9 @@ python3 '${pyPath}'
     if (!reachedTerminal) {
       const header = `Job ${jobId} ${state || 'RUNNING'} (timeout after ${elapsed}s, still active)`;
       const hint = `Artifacts preserved on ${HOST}:\n  script: ${scriptPath}\n  stdout: ${outPath}\n  stderr: ${errPath}\n  code:   ${pyPath}\nUse slurm_status / slurm_log / slurm_cancel to follow up.`;
-      return { content: [{ type: 'text', text: `${header}\n\n${hint}` }], isError: true };
+      // A job that outran the wait budget but is still running has NOT failed — this is
+      // an informational live-job handle, not an error.
+      return { content: [{ type: 'text', text: `${header}\n\n${hint}` }] };
     }
 
     // Terminal state reached — safe to read and clean up.
@@ -953,7 +955,7 @@ function dispatch(msg) {
     return respond(id, {
       protocolVersion: '2024-11-05',
       capabilities: { tools: {} },
-      serverInfo: { name: 'mcp-ssh-remote', version: '2.2.0' }
+      serverInfo: { name: 'mcp-ssh-remote', version: PKG_VERSION }
     });
   }
 
