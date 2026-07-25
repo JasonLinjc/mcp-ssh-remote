@@ -143,6 +143,14 @@ Then just pass `--host myserver` — the ProxyCommand is followed automatically.
 | `tail_file` | Read the last N lines of a remote file (useful for monitoring logs) |
 | `disk_usage` | Check disk usage of a file or directory (with optional depth) |
 
+## Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MCP_SSH_MULTIPLEX` | unset (off) | Set to `1` to enable SSH ControlMaster multiplexing — see [SSH multiplexing](#ssh-multiplexing) |
+| `MCP_CONDA_SH` | auto-discovered | Path to `conda.sh` for `run_python`. Batch jobs run in a non-interactive shell where `conda` is often not on `PATH`, so auto-discovery fails on many clusters — set this explicitly |
+| `MCP_REMOTE_TMP` | `$HOME/.mcp-ssh-remote/tmp` | Remote scratch directory for `run_python` artifacts. **Must be on shared storage** visible to compute nodes: `/tmp` is typically node-local tmpfs, so a script staged there from the login node is not visible to the job, and its logs are not readable afterwards |
+
 ## Typical Workflow
 
 ```

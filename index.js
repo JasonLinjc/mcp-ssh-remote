@@ -167,6 +167,38 @@ function safePath(p) {
   return p.replace(/'/g, "'\\''");
 }
 
+// Coerce a client-supplied value to a bounded integer. MCP clients may send
+// strings for "number" fields and these land in unquoted shell positions
+// (head -n, tail -n, du --max-depth), so they must never reach the shell raw.
+function safeInt(v, fallback, min = 0, max = 1e9) {
+  const n = Number.parseInt(v, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(Math.max(n, min), max);
+}
+
+// Quote any client-supplied scalar as a single shell token. Job IDs and
+// partitions are declared as strings and would otherwise be interpolated bare.
+function q(v) {
+  return shellQuote(String(v ?? ''));
+}
+
+// Remote scratch directory for run_python artifacts. It must live on shared
+// storage: the batch script executes on a compute node, whose /tmp is usually
+// node-local tmpfs, so anything written here from the login node would be
+// invisible to the job (and its logs invisible to us afterwards).
+let REMOTE_TMP = null;
+function remoteTmpDir() {
+  if (REMOTE_TMP) return REMOTE_TMP;
+  if (process.env.MCP_REMOTE_TMP) {
+    REMOTE_TMP = process.env.MCP_REMOTE_TMP.replace(/\/+$/, '');
+    return REMOTE_TMP;
+  }
+  const r = ssh('echo "$HOME"', 15);
+  const home = (r.stdout || '').trim().split('\n').pop();
+  REMOTE_TMP = home && home.startsWith('/') ? `${home}/.mcp-ssh-remote/tmp` : '/tmp';
+  return REMOTE_TMP;
+}
+
 const TOOLS = [
   {
     name: 'execute_command',
@@ -447,13 +479,15 @@ function handleToolCall(name, args) {
   // --- read_file ---
   if (name === 'read_file') {
     const sp = safePath(args.path);
+    const offset = args.offset != null ? safeInt(args.offset, 1, 1) : null;
+    const limit = args.limit != null ? safeInt(args.limit, 2000, 1) : null;
     let cmd;
-    if (args.offset && args.limit) {
-      cmd = `sed -n '${args.offset},${args.offset + args.limit - 1}p' '${sp}' | cat -n`;
-    } else if (args.offset) {
-      cmd = `tail -n +${args.offset} '${sp}' | cat -n`;
-    } else if (args.limit) {
-      cmd = `head -n ${args.limit} '${sp}' | cat -n`;
+    if (offset && limit) {
+      cmd = `sed -n '${offset},${offset + limit - 1}p' '${sp}' | cat -n`;
+    } else if (offset) {
+      cmd = `tail -n +${offset} '${sp}' | cat -n`;
+    } else if (limit) {
+      cmd = `head -n ${limit} '${sp}' | cat -n`;
     } else {
       cmd = `cat -n '${sp}'`;
     }
@@ -476,41 +510,39 @@ function handleToolCall(name, args) {
 
   // --- edit_file ---
   if (name === 'edit_file') {
-    const sp = safePath(args.path);
-
-    // First check the old_string occurs exactly once
-    const countR = sshWithStdin(
-      `python3 -c "
-import sys
-content = open('${sp}', 'r').read()
-old = sys.stdin.read()
-count = content.count(old)
-print(count)
-"`, args.old_string, 30);
-
-    if (countR.error || countR.status !== 0)
-      return { content: [{ type: 'text', text: `Error: ${countR.stderr || countR.error}` }], isError: true };
-
-    const count = parseInt(countR.stdout.trim(), 10);
-    if (count === 0)
-      return { content: [{ type: 'text', text: `Error: old_string not found in ${args.path}` }], isError: true };
-    if (count > 1)
-      return { content: [{ type: 'text', text: `Error: old_string found ${count} times in ${args.path} (must be unique)` }], isError: true };
-
-    // Perform the replacement using python to handle multiline and special chars safely
-    const editPayload = JSON.stringify({ old: args.old_string, new: args.new_string });
-    const editR = sshWithStdin(
-      `python3 -c "
-import sys, json
-data = json.load(sys.stdin)
-content = open('${sp}', 'r').read()
-content = content.replace(data['old'], data['new'], 1)
-open('${sp}', 'w').write(content)
-print('OK')
-"`, editPayload, 30);
+    // The path travels in the stdin payload rather than being interpolated into
+    // the program text: a double-quoted `python3 -c "..."` still lets the remote
+    // shell expand $, backticks and backslashes, which silently rewrites any
+    // path containing them. Count and replace happen in one pass so the
+    // uniqueness check can't race a concurrent write.
+    const payload = JSON.stringify({ path: args.path, old: args.old_string, new: args.new_string });
+    const program = [
+      'import sys, json',
+      'd = json.load(sys.stdin)',
+      'p = d["path"]',
+      'with open(p, "r", encoding="utf-8", errors="surrogateescape") as f: content = f.read()',
+      'n = content.count(d["old"])',
+      'if n != 1:',
+      '    print("COUNT:%d" % n)',
+      '    sys.exit(0)',
+      'with open(p, "w", encoding="utf-8", errors="surrogateescape") as f: f.write(content.replace(d["old"], d["new"], 1))',
+      'print("OK")'
+    ].join('\n');
+    const editR = sshWithStdin(`python3 -c ${shellQuote(program)}`, payload, 30);
 
     if (editR.error || editR.status !== 0)
       return { content: [{ type: 'text', text: `Error editing file: ${editR.stderr || editR.error}` }], isError: true };
+
+    const out = editR.stdout.trim();
+    const countMatch = out.match(/^COUNT:(\d+)$/m);
+    if (countMatch) {
+      const count = parseInt(countMatch[1], 10);
+      if (count === 0)
+        return { content: [{ type: 'text', text: `Error: old_string not found in ${args.path}` }], isError: true };
+      return { content: [{ type: 'text', text: `Error: old_string found ${count} times in ${args.path} (must be unique)` }], isError: true };
+    }
+    if (!/^OK$/m.test(out))
+      return { content: [{ type: 'text', text: `Error editing file: unexpected output: ${out || editR.stderr}` }], isError: true };
     return { content: [{ type: 'text', text: `Edited ${args.path}` }] };
   }
 
@@ -526,18 +558,25 @@ print('OK')
   // --- grep_files ---
   if (name === 'grep_files') {
     const sp = safePath(args.path);
-    const maxResults = args.max_results || 100;
+    const maxResults = safeInt(args.max_results, 100, 1, 10000);
     const flags = ['-rn', '--color=never'];
     if (args.case_insensitive) flags.push('-i');
     if (args.include) flags.push(`--include='${safePath(args.include)}'`);
-    const r = ssh(`grep ${flags.join(' ')} '${safePath(args.pattern)}' '${sp}' | head -n ${maxResults}`, 60);
+    // Report grep's own status, not head's. A plain pipeline always exits with
+    // head's status (~always 0), which hid real failures like a missing path
+    // behind "No matches found". 141 = grep killed by SIGPIPE once head had
+    // taken its quota, which means the output was simply truncated.
+    const r = ssh(
+      `grep ${flags.join(' ')} '${safePath(args.pattern)}' '${sp}' | head -n ${maxResults}; exit \${PIPESTATUS[0]}`,
+      60);
     if (r.error)
       return { content: [{ type: 'text', text: `Error: ${r.error}` }], isError: true };
     if (r.status === 1)
       return { content: [{ type: 'text', text: 'No matches found.' }] };
-    if (r.status !== 0 && r.status !== 1)
-      return { content: [{ type: 'text', text: `Error: ${r.stderr}` }], isError: true };
-    return { content: [{ type: 'text', text: r.stdout || 'No matches found.' }] };
+    if (r.status !== 0 && r.status !== 141)
+      return { content: [{ type: 'text', text: `Error: ${r.stderr || r.stdout || `grep exited ${r.status}`}` }], isError: true };
+    const truncated = r.status === 141 ? `\n[truncated at ${maxResults} matches]` : '';
+    return { content: [{ type: 'text', text: (r.stdout || 'No matches found.') + truncated }] };
   }
 
   // --- glob_files ---
@@ -576,11 +615,12 @@ print('OK')
       return { content: [{ type: 'text', text: 'Error: provide either script_path or script_content' }], isError: true };
 
     const sbatchArgs = [];
-    if (args.partition) sbatchArgs.push(`-p ${args.partition}`);
-    if (args.job_name) sbatchArgs.push(`-J ${args.job_name}`);
-    if (args.gpus) sbatchArgs.push(`--gres=gpu:${args.gpus}`);
-    if (args.nodes) sbatchArgs.push(`-N ${args.nodes}`);
-    if (args.time) sbatchArgs.push(`-t ${args.time}`);
+    if (args.partition) sbatchArgs.push(`-p ${q(args.partition)}`);
+    if (args.job_name) sbatchArgs.push(`-J ${q(args.job_name)}`);
+    if (args.gpus) sbatchArgs.push(`--gres=gpu:${safeInt(args.gpus, 1, 1, 64)}`);
+    if (args.nodes) sbatchArgs.push(`-N ${safeInt(args.nodes, 1, 1, 1024)}`);
+    if (args.time) sbatchArgs.push(`-t ${q(args.time)}`);
+    // extra_args stays raw on purpose: callers use it to pass arbitrary sbatch flags.
     if (args.extra_args) sbatchArgs.push(args.extra_args);
 
     const r = ssh(`sbatch ${sbatchArgs.join(' ')} '${safePath(scriptPath)}' 2>&1`, 30);
@@ -592,7 +632,7 @@ print('OK')
 
   // --- slurm_cancel ---
   if (name === 'slurm_cancel') {
-    const r = ssh(`scancel ${args.job_id} 2>&1`, 15);
+    const r = ssh(`scancel ${q(args.job_id)} 2>&1`, 15);
     if (r.error || r.status !== 0)
       return { content: [{ type: 'text', text: `Error cancelling job ${args.job_id}: ${r.error || r.stdout || r.stderr}` }], isError: true };
     return { content: [{ type: 'text', text: r.stdout || `Cancelled job ${args.job_id}` }] };
@@ -600,7 +640,7 @@ print('OK')
 
   // --- slurm_job_info ---
   if (name === 'slurm_job_info') {
-    const r = ssh(`scontrol show job ${args.job_id} 2>&1`, 15);
+    const r = ssh(`scontrol show job ${q(args.job_id)} 2>&1`, 15);
     if (r.error || r.status !== 0)
       return { content: [{ type: 'text', text: `Error: ${r.error || r.stdout || r.stderr}` }], isError: true };
     return { content: [{ type: 'text', text: r.stdout + (r.stderr ? `\n${r.stderr}` : '') }] };
@@ -608,9 +648,9 @@ print('OK')
 
   // --- slurm_log ---
   if (name === 'slurm_log') {
-    const lines = args.lines || 100;
+    const lines = safeInt(args.lines, 100, 1, 100000);
     // First find the log file path from job info
-    const infoR = ssh(`scontrol show job ${args.job_id} 2>&1`, 15);
+    const infoR = ssh(`scontrol show job ${q(args.job_id)} 2>&1`, 15);
     if (infoR.error)
       return { content: [{ type: 'text', text: `Error: ${infoR.error}` }], isError: true };
 
@@ -715,7 +755,7 @@ print('OK')
   if (name === 'slurm_array_summary') {
     const jobId = args.job_id;
     // Get per-task status via sacct (works for running and completed jobs)
-    const r = ssh(`sacct -j ${jobId} --format=JobID%30,State%20,ExitCode%10,Elapsed%12,NodeList%15 --noheader --parsable2 2>&1`, 30);
+    const r = ssh(`sacct -j ${q(jobId)} --format=JobID%30,State%20,ExitCode%10,Elapsed%12,NodeList%15 --noheader --parsable2 2>&1`, 30);
     if (r.error)
       return { content: [{ type: 'text', text: `Error: ${r.error}` }], isError: true };
 
@@ -741,7 +781,7 @@ print('OK')
 
     if (tasks.length === 0) {
       // Fallback: maybe it's still pending as a batch, check squeue
-      const sq = ssh(`squeue -j ${jobId} -o "%.10i %.2t %.12M %R" --noheader 2>&1`, 15);
+      const sq = ssh(`squeue -j ${q(jobId)} -o "%.10i %.2t %.12M %R" --noheader 2>&1`, 15);
       return { content: [{ type: 'text', text: `No completed/running task data from sacct.\nsqueue:\n${sq.stdout || '(no output)'}` }] };
     }
 
@@ -783,7 +823,7 @@ print('OK')
   // --- tail_file ---
   if (name === 'tail_file') {
     const sp = safePath(args.path);
-    const lines = args.lines || 50;
+    const lines = safeInt(args.lines, 50, 1, 100000);
     const r = ssh(`tail -n ${lines} '${sp}' 2>&1`, 60);
     if (r.error || r.status !== 0)
       return { content: [{ type: 'text', text: `Error reading file: ${r.stderr || r.error}` }], isError: true };
@@ -795,7 +835,7 @@ print('OK')
     const sp = safePath(args.path);
     let cmd;
     if (args.max_depth != null) {
-      cmd = `du -h --max-depth=${args.max_depth} '${sp}' 2>&1`;
+      cmd = `du -h --max-depth=${safeInt(args.max_depth, 1, 0, 20)} '${sp}' 2>&1`;
     } else {
       cmd = `du -sh '${sp}' 2>&1`;
     }
@@ -810,18 +850,22 @@ print('OK')
     const condaEnv = args.conda_env || 'jc_py311';
     const partition = args.partition || 'gpu31';
     const workDir = args.working_dir || '';
-    const maxWait = Math.min(args.timeout || 300, 600);
+    const maxWait = Math.min(safeInt(args.timeout, 300, 1), 600);
     const mem = args.mem || '8G';
-    const cpus = args.cpus || 2;
+    const cpus = safeInt(args.cpus, 2, 1, 256);
     const timeLimit = args.time_limit || '0:10:00';
 
+    // Artifacts must sit on shared storage, not /tmp: the batch script runs on a
+    // compute node whose /tmp is typically node-local tmpfs, so a script staged
+    // here would be missing there and its logs would be unreadable from here.
+    const tmpDir = remoteTmpDir();
     const ts = Date.now();
-    const pyPath = `/tmp/mcp_py_${ts}.py`;
-    const outPath = `/tmp/mcp_py_${ts}.out`;
-    const errPath = `/tmp/mcp_py_${ts}.err`;
+    const pyPath = `${tmpDir}/mcp_py_${ts}.py`;
+    const outPath = `${tmpDir}/mcp_py_${ts}.out`;
+    const errPath = `${tmpDir}/mcp_py_${ts}.err`;
 
     // Write Python code to temp file
-    const writeR = sshWithStdin(`cat > '${pyPath}'`, args.code, 15);
+    const writeR = sshWithStdin(`mkdir -p '${safePath(tmpDir)}' && cat > '${safePath(pyPath)}'`, args.code, 15);
     if (writeR.error || writeR.status !== 0)
       return { content: [{ type: 'text', text: `Error writing script: ${writeR.stderr || writeR.error}` }], isError: true };
 
@@ -848,15 +892,15 @@ fi`;
 ${cdLine}
 ${condaInit}
 conda activate ${condaEnv}
-python3 '${pyPath}'
+python3 '${safePath(pyPath)}'
 `;
-    const scriptPath = `/tmp/mcp_py_${ts}.sh`;
-    const writeS = sshWithStdin(`cat > '${scriptPath}' && chmod +x '${scriptPath}'`, slurmScript, 15);
+    const scriptPath = `${tmpDir}/mcp_py_${ts}.sh`;
+    const writeS = sshWithStdin(`cat > '${safePath(scriptPath)}' && chmod +x '${safePath(scriptPath)}'`, slurmScript, 15);
     if (writeS.error || writeS.status !== 0)
       return { content: [{ type: 'text', text: `Error writing Slurm script: ${writeS.stderr || writeS.error}` }], isError: true };
 
     // Submit
-    const subR = ssh(`sbatch '${scriptPath}' 2>&1`, 30);
+    const subR = ssh(`sbatch '${safePath(scriptPath)}' 2>&1`, 30);
     if (subR.error || !subR.stdout.includes('Submitted'))
       return { content: [{ type: 'text', text: `Submission failed: ${subR.stdout || ''} ${subR.stderr || subR.error || ''}` }], isError: true };
 
@@ -871,7 +915,7 @@ python3 '${pyPath}'
     let reachedTerminal = false;
 
     while (Date.now() - startTime < maxWait * 1000) {
-      const stateR = ssh(`sacct -j ${jobId} --format=State%20 --noheader --parsable2 2>&1 | head -1`, 15);
+      const stateR = ssh(`sacct -j ${q(jobId)} --format=State%20 --noheader --parsable2 2>&1 | head -1`, 15);
       if (stateR.stdout) {
         state = stateR.stdout.trim();
         // sacct renders some states with a suffix (e.g. "CANCELLED by 1000"); match the base word.
@@ -895,9 +939,9 @@ python3 '${pyPath}'
     }
 
     // Terminal state reached — safe to read and clean up.
-    const outR = ssh(`cat '${outPath}' 2>/dev/null`, 30);
-    const errR = ssh(`cat '${errPath}' 2>/dev/null`, 30);
-    ssh(`rm -f '${pyPath}' '${scriptPath}' '${outPath}' '${errPath}' 2>/dev/null`, 10);
+    const outR = ssh(`cat '${safePath(outPath)}' 2>/dev/null`, 30);
+    const errR = ssh(`cat '${safePath(errPath)}' 2>/dev/null`, 30);
+    ssh(`rm -f '${safePath(pyPath)}' '${safePath(scriptPath)}' '${safePath(outPath)}' '${safePath(errPath)}' 2>/dev/null`, 10);
 
     const stdout = outR.stdout || '(no output)';
     const stderr = errR.stdout || '';
@@ -914,7 +958,7 @@ python3 '${pyPath}'
   if (name === 'slurm_resubmit_failed') {
     const jobId = args.job_id;
     // Get failed task IDs via sacct
-    const r = ssh(`sacct -j ${jobId} --format=JobID%30,State%20 --noheader --parsable2 2>&1`, 30);
+    const r = ssh(`sacct -j ${q(jobId)} --format=JobID%30,State%20 --noheader --parsable2 2>&1`, 30);
     if (r.error)
       return { content: [{ type: 'text', text: `Error: ${r.error}` }], isError: true };
 
